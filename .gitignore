@@ -1,0 +1,14 @@
+# 编译产物
+bin/
+obj/
+dist/
+
+# 第三方二进制（希沃版权，不入库；编译前自行放到 lib/）
+lib/
+ref/
+
+# dnSpy 临时文件
+*.bak
+*.orig
+
+.DS_Store
