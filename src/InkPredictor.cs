@@ -34,9 +34,11 @@ namespace Cvte.Paint.Ink.InkPredictors
     {
         /// <summary>
         /// 固定的预测时长（毫秒）。不读任何 UI / 板级设置，只在编译期由 csproj 的
-        /// <c>PredictDurationMs</c> 决定（60 / 120 / 160 三个预编译变体）。
+        /// <c>PredictDurationMs</c> 决定（30 / 60 / 120 / 160 四个预编译变体）。
         /// </summary>
-#if PREDICT_DURATION_60
+#if PREDICT_DURATION_30
+        internal const double PredictDurationMilliseconds = 30.0;
+#elif PREDICT_DURATION_60
         internal const double PredictDurationMilliseconds = 60.0;
 #elif PREDICT_DURATION_160
         internal const double PredictDurationMilliseconds = 160.0;
@@ -326,16 +328,58 @@ namespace Cvte.Paint.Ink.InkPredictors
 
     /// <summary>
     /// 原生预测器（<c>libinkprediction-csharp.dll</c>）的封装：生命周期 + 一次预测调用。
+    /// <para>
+    /// 尾巴长度**不完全交给原生**：触摸上报的包间隔并不均匀，原生按「相邻两包位移 ÷ 时间差」
+    /// 估速度，匀速滑动也会算出忽大忽小的速度，尾巴长度于是跟着一跳一跳。
+    /// </para>
+    /// <para>
+    /// 所以这里改成：长度由我们自己按**时间窗**估速度（窗口平均 + 时间常数平滑 + 单帧伸缩限幅），
+    /// 原生的输出只当**形状**（往哪弯、弯多少），按弧长归一化后缩放到目标长度。
+    /// </para>
     /// </summary>
     internal sealed class PredictorCore
     {
+        // ==== 长度平滑参数：想调手感只改这里 ====
+
+        /// <summary>估速度用的时间窗（毫秒）。调大更稳但更迟钝。</summary>
+        private const double SpeedWindowMilliseconds = 90.0;
+
+        /// <summary>速度的时间常数（毫秒）。调大更平滑、跟手变慢。</summary>
+        private const double SpeedTimeConstantMilliseconds = 45.0;
+
+        /// <summary>单包允许的最大伸长倍数（急加速时）。</summary>
+        private const double MaxGrowthPerFrame = 1.18;
+
+        /// <summary>单包允许的最大收缩倍数（急停时）。</summary>
+        private const double MaxShrinkPerFrame = 0.85;
+
+        /// <summary>尾巴长度上限（像素），防止异常速度炸出一根长线。</summary>
+        private const double MaxTailPixels = 400.0;
+
+        /// <summary>速度采样队列容量（一个时间窗内的样本数，够用即可）。</summary>
+        private const int SampleCapacity = 24;
+
         private readonly InkPredictor _predictor;
         private readonly Stopwatch _clock;
+        private readonly double _durationMilliseconds;
+
+        private readonly double[] _sampleX = new double[SampleCapacity];
+        private readonly double[] _sampleY = new double[SampleCapacity];
+        private readonly double[] _sampleTime = new double[SampleCapacity];
+        private int _sampleStart;
+        private int _sampleCount;
+
         private bool _isStarted;
+        private bool _hasSpeed;
+        private bool _hasLength;
+        private double _smoothedSpeed;
+        private double _lastLength;
+        private double _lastPredictMilliseconds;
 
         public PredictorCore(double predictDurationMilliseconds)
         {
             _clock = Stopwatch.StartNew();
+            _durationMilliseconds = predictDurationMilliseconds;
             try
             {
                 _predictor = new InkPredictor();
@@ -346,18 +390,6 @@ namespace Cvte.Paint.Ink.InkPredictors
                 // 原生库缺失或初始化失败时静默退化：Predicted 恒为 null，不影响正常书写。
                 _predictor = null;
             }
-        }
-
-        /// <summary>
-        /// 单调递增的毫秒时间戳。
-        /// <para>
-        /// 原生预测器靠「位移 ÷ 时间差」估速度再外推，时间戳必须真实递增：
-        /// 传常量（如 -1）时速度恒为 0，预测点与笔尖重合，看着就是「完全没有预测效果」。
-        /// </para>
-        /// </summary>
-        private long NowMilliseconds
-        {
-            get { return (long) Math.Round(_clock.Elapsed.TotalMilliseconds); }
         }
 
         /// <summary>本包算出来的预测点；没出点时为 null。</summary>
@@ -383,31 +415,47 @@ namespace Cvte.Paint.Ink.InkPredictors
 
             try
             {
+                // 时间戳必须真实递增：传常量时原生算出的速度恒为 0，预测点与笔尖重合。
+                double now = _clock.Elapsed.TotalMilliseconds;
+                long timestamp = (long) Math.Round(now);
+
                 if (!_isStarted)
                 {
-                    _predictor.onPointStart((float) x, (float) y, NowMilliseconds, 1f, 0f, 0f);
+                    _predictor.onPointStart((float) x, (float) y, timestamp, 1f, 0f, 0f);
                     _isStarted = true;
+                    PushSample(x, y, now);
+                    _lastPredictMilliseconds = now;
                     return;
                 }
 
-                PointF[] points = _predictor.onPointMove((float) x, (float) y, NowMilliseconds, 1f, 0f, 0f);
+                PushSample(x, y, now);
 
-                if (points == null || points.Length == 0)
+                double speed;
+                double directionX;
+                double directionY;
+                ResolveWindowMotion(now, out speed, out directionX, out directionY);
+
+                double length = ResolveTailLength(speed, now);
+
+                PointF[] native = _predictor.onPointMove((float) x, (float) y, timestamp, 1f, 0f, 0f);
+                PointF[] tail = NormalizeTail(native, x, y, length, directionX, directionY);
+
+                if (tail == null || tail.Length == 0)
                 {
                     Predicted = null;
                     return;
                 }
 
                 StylusPointCollection collection =
-                    new StylusPointCollection(template.Description, points.Length);
-                for (int i = 0; i < points.Length; i++)
+                    new StylusPointCollection(template.Description, tail.Length);
+                for (int i = 0; i < tail.Length; i++)
                 {
                     StylusPoint predictedPoint = template;
-                    predictedPoint.X = points[i].x;
-                    predictedPoint.Y = points[i].y;
+                    predictedPoint.X = tail[i].x;
+                    predictedPoint.Y = tail[i].y;
 
                     // 越靠尾巴越细，形成自然收笔。
-                    float progress = (i + 1f) / points.Length;
+                    float progress = (i + 1f) / tail.Length;
                     SetPressure(ref predictedPoint, ClampPressure(startPressure * (1f - 0.35f * progress)));
                     collection.Add(predictedPoint);
                 }
@@ -419,6 +467,221 @@ namespace Cvte.Paint.Ink.InkPredictors
                 // 预测只是渲染增强，任何异常都不应打断书写。
                 Predicted = null;
             }
+        }
+
+        /// <summary>
+        /// 记录一次笔尖位置。同一毫秒内的多点（触摸包常见）只更新位置，不新增样本，
+        /// 否则时间窗里全是 dt≈0 的样本，速度会被抬到无穷大。
+        /// </summary>
+        private void PushSample(double x, double y, double now)
+        {
+            if (_sampleCount > 0)
+            {
+                int last = (_sampleStart + _sampleCount - 1) % SampleCapacity;
+                if (now - _sampleTime[last] < 1.0)
+                {
+                    _sampleX[last] = x;
+                    _sampleY[last] = y;
+                    return;
+                }
+            }
+
+            if (_sampleCount == SampleCapacity)
+            {
+                _sampleStart = (_sampleStart + 1) % SampleCapacity;
+                _sampleCount--;
+            }
+
+            int index = (_sampleStart + _sampleCount) % SampleCapacity;
+            _sampleX[index] = x;
+            _sampleY[index] = y;
+            _sampleTime[index] = now;
+            _sampleCount++;
+
+            // 丢掉时间窗外的旧样本，至少保留两个（否则算不出速度）。
+            while (_sampleCount > 2 && now - _sampleTime[_sampleStart] > SpeedWindowMilliseconds)
+            {
+                _sampleStart = (_sampleStart + 1) % SampleCapacity;
+                _sampleCount--;
+            }
+        }
+
+        /// <summary>
+        /// 用整个时间窗估速度：走的是**路径长度**（不是首尾直线），转弯时不会低估；
+        /// 方向取首尾位移，作为原生没出点时的兜底方向。
+        /// </summary>
+        private void ResolveWindowMotion(
+            double now, out double speed, out double directionX, out double directionY)
+        {
+            speed = 0;
+            directionX = 0;
+            directionY = 0;
+
+            if (_sampleCount < 2)
+            {
+                return;
+            }
+
+            int first = _sampleStart;
+            int last = (_sampleStart + _sampleCount - 1) % SampleCapacity;
+
+            double path = 0;
+            for (int i = 1; i < _sampleCount; i++)
+            {
+                int previous = (_sampleStart + i - 1) % SampleCapacity;
+                int current = (_sampleStart + i) % SampleCapacity;
+                path += Distance(
+                    _sampleX[previous], _sampleY[previous], _sampleX[current], _sampleY[current]);
+            }
+
+            double span = _sampleTime[last] - _sampleTime[first];
+            if (span >= 1.0)
+            {
+                speed = path / span * 1000.0;
+            }
+
+            directionX = _sampleX[last] - _sampleX[first];
+            directionY = _sampleY[last] - _sampleY[first];
+        }
+
+        /// <summary>
+        /// 目标尾巴长度（像素）= 平滑后的速度 × 预测时长，再按时间常数平滑一次并限幅。
+        /// </summary>
+        private double ResolveTailLength(double speed, double now)
+        {
+            double dt = now - _lastPredictMilliseconds;
+            _lastPredictMilliseconds = now;
+            if (dt < 0)
+            {
+                dt = 0;
+            }
+            else if (dt > 120)
+            {
+                dt = 120;
+            }
+
+            if (!_hasSpeed)
+            {
+                // 一笔的第一次预测直接用当前值，避免从 0 爬升时尾巴先"长出来"。
+                _smoothedSpeed = speed;
+                _hasSpeed = true;
+            }
+            else
+            {
+                double alpha = 1 - Math.Exp(-dt / SpeedTimeConstantMilliseconds);
+                _smoothedSpeed += (speed - _smoothedSpeed) * alpha;
+            }
+
+            double length = _smoothedSpeed * _durationMilliseconds / 1000.0;
+            if (length > MaxTailPixels)
+            {
+                length = MaxTailPixels;
+            }
+            else if (length < 0)
+            {
+                length = 0;
+            }
+
+            if (!_hasLength || _lastLength <= 0.5)
+            {
+                _lastLength = length;
+                _hasLength = true;
+                return length;
+            }
+
+            double ratio = length / _lastLength;
+            if (ratio > MaxGrowthPerFrame)
+            {
+                ratio = MaxGrowthPerFrame;
+            }
+            else if (ratio < MaxShrinkPerFrame)
+            {
+                ratio = MaxShrinkPerFrame;
+            }
+
+            _lastLength = _lastLength * ratio;
+            return _lastLength;
+        }
+
+        /// <summary>
+        /// 把原生的点当作**形状**，缩放到目标长度：按自身弧长算比例，逐点相对笔尖缩放。
+        /// 原生没出点时用时间窗方向画一条直尾巴，避免尾巴一帧有一帧无地闪。
+        /// </summary>
+        private static PointF[] NormalizeTail(
+            PointF[] native, double x, double y, double length,
+            double directionX, double directionY)
+        {
+            if (length < 1.0)
+            {
+                return null;
+            }
+
+            if (native != null && native.Length > 0)
+            {
+                double arc = Distance(x, y, native[0].x, native[0].y);
+                for (int i = 1; i < native.Length; i++)
+                {
+                    arc += Distance(
+                        native[i - 1].x, native[i - 1].y, native[i].x, native[i].y);
+                }
+
+                if (arc > 1.0)
+                {
+                    double scale = length / arc;
+                    if (scale < 0.2)
+                    {
+                        scale = 0.2;
+                    }
+                    else if (scale > 6.0)
+                    {
+                        scale = 6.0;
+                    }
+
+                    PointF[] scaled = new PointF[native.Length];
+                    for (int i = 0; i < native.Length; i++)
+                    {
+                        scaled[i] = new PointF(
+                            (float) (x + (native[i].x - x) * scale),
+                            (float) (y + (native[i].y - y) * scale));
+                    }
+
+                    return scaled;
+                }
+            }
+
+            return BuildStraightTail(x, y, length, directionX, directionY);
+        }
+
+        private static PointF[] BuildStraightTail(
+            double x, double y, double length, double directionX, double directionY)
+        {
+            double magnitude = Math.Sqrt(directionX * directionX + directionY * directionY);
+            if (magnitude < 0.001)
+            {
+                return null;
+            }
+
+            directionX /= magnitude;
+            directionY /= magnitude;
+
+            const int steps = 4;
+            PointF[] tail = new PointF[steps];
+            for (int i = 0; i < steps; i++)
+            {
+                double distance = length * (i + 1) / steps;
+                tail[i] = new PointF(
+                    (float) (x + directionX * distance),
+                    (float) (y + directionY * distance));
+            }
+
+            return tail;
+        }
+
+        private static double Distance(double x1, double y1, double x2, double y2)
+        {
+            double dx = x2 - x1;
+            double dy = y2 - y1;
+            return Math.Sqrt(dx * dx + dy * dy);
         }
 
         private static float ClampPressure(float pressure)

@@ -1,10 +1,10 @@
 @echo off
-rem ä¸€æ¬¡ç¼–å‡ºä¸‰ä¸ªé¢„æµ‹æ—¶é•¿çš„ DLLï¼šdist\60msã€dist\120msã€dist\160ms
-rem ç”¨æ³•ï¼šåŒå‡»ï¼Œæˆ–åœ¨å‘½ä»¤è¡Œæ‰§è¡Œ build-dist.cmd
+rem Ò»´Î±à³öËÄ¸öÔ¤²âÊ±³¤µÄ DLL£ºdist\30ms¡¢dist\60ms¡¢dist\120ms¡¢dist\160ms
+rem ÓÃ·¨£ºË«»÷£¬»òÔÚÃüÁîĞĞÖ´ĞĞ build-dist.cmd
 setlocal
 cd /d "%~dp0"
 
-for %%d in (60 120 160) do (
+for %%d in (30 60 120 160) do (
     echo === PredictDurationMs=%%d ===
     dotnet build "src\Cvte.Paint.InkPredictor.csproj" -c Release -v q -nologo /p:PredictDurationMs=%%d
     if errorlevel 1 goto :failed
@@ -13,10 +13,10 @@ for %%d in (60 120 160) do (
 )
 
 echo.
-echo å®Œæˆï¼šdist\60msã€dist\120msã€dist\160ms
+echo Íê³É£ºdist\30ms¡¢dist\60ms¡¢dist\120ms¡¢dist\160ms
 exit /b 0
 
 :failed
 echo.
-echo ç¼–è¯‘å¤±è´¥ï¼Œå·²ä¸­æ­¢ã€‚
+echo ±àÒëÊ§°Ü£¬ÒÑÖĞÖ¹¡£
 exit /b 1

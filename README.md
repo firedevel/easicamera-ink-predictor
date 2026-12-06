@@ -1,7 +1,5 @@
 # EasiCamera 输入预测移植
 
-纯deepseek的工作
-
 EasiNote5C 的笔迹输入预测（Ink Prediction）搬到 **EasiCamera 2.0.10.4023**：
 
 - 固定预测时长，不移植任何 UI / 板级设置；提供 **60 / 120 / 160 ms** 三个预编译版本；
@@ -72,8 +70,8 @@ PenMode → DynamicInk.AppendPoints → SoftPenDynamicInk
 
 
 ## 已知限制
-- 预测长度直接来自原生预测器的外推（速度 × 预测时长），**快慢切换时尾巴长度会跳变**，
-  目前没有做时间维平滑；
+- 尾巴长度按时间窗估速度后再平滑（触摸上报不均匀时不会一跳一跳），但**急加速/急停**仍有
+  0.15 秒左右的跟随延迟；
 - 若设备走 `CameraHardwareAccelaratedWritingMode`（MCU 硬件直绘），软件层拿不到点流，
   任何软件预测都无效；
 - 抬笔后笔迹会包含最后一帧的预测段，长度比手画略长一点。
