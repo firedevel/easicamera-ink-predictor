@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>5</LangVersion>
+    <RootNamespace>EasiCameraPredictor</RootNamespace>
+    <AssemblyName>EasiCameraPredictor</AssemblyName>
+    <OutputPath>bin\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <DebugType>none</DebugType>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <!-- 预测时长（毫秒），编译参数传入：/p:PredictDurationMs=NN，默认 120 -->
+    <PredictDurationMs Condition="'$(PredictDurationMs)' == ''">120</PredictDurationMs>
+  </PropertyGroup>
+
+  <Target Name="GenPredictDuration" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_GeneratedFile>$(IntermediateOutputPath)PredictDuration.g.cs</_GeneratedFile>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <ItemGroup>
+      <Compile Include="$(_GeneratedFile)" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_GeneratedFile)" Overwrite="true" Lines="&#10;// &lt;auto-generated&gt; 由 csproj GenPredictDuration 目标生成（/p:PredictDurationMs=NN）&#10;namespace EasiCameraPredictor&#10;{&#10;    internal sealed partial class LinearPredictor&#10;    {&#10;        public const double PredictDurationMs = $(PredictDurationMs)%3B&#10;    }&#10;}" />
+  </Target>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="WindowsBase" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+    <Reference Include="Cvte.Paint.Shell">
+      <HintPath>C:\Program Files (x86)\Seewo\EasiCamera\EasiCamera_2.0.10.4023\Main\Cvte.Paint.Shell.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Cvte.Paint.Framework">
+      <HintPath>C:\Program Files (x86)\Seewo\EasiCamera\EasiCamera_2.0.10.4023\Main\Cvte.Paint.Framework.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="EasiCamera.Api">
+      <HintPath>C:\Program Files (x86)\Seewo\EasiCamera\EasiCamera_2.0.10.4023\Main\EasiCamera.Api.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>
